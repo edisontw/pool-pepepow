@@ -974,6 +974,37 @@
     );
   }
 
+  const WORKER_FILTER_KEY = "pepepow_worker_filters";
+
+  function readWorkerFilters() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(WORKER_FILTER_KEY)) || {};
+      return { hideOffline: saved.hideOffline !== false, days: [0, 7, 30].includes(saved.days) ? saved.days : 7 };
+    } catch (_error) {
+      return { hideOffline: true, days: 7 };
+    }
+  }
+
+  function filterMinerWorkers(workers, filters, activeWindowSeconds, now = Date.now()) {
+    return workers.filter((worker) => {
+      if (!worker || typeof worker !== "object") return false;
+      const lastShare = Date.parse(worker.lastShareAt);
+      const age = Number.isFinite(lastShare) ? Math.max(0, now - lastShare) : Infinity;
+      if (filters.days > 0 && age > filters.days * 86400000) return false;
+      return !filters.hideOffline || age <= activeWindowSeconds * 1000;
+    });
+  }
+
+  function renderWorkerTable(workers, filters, activeWindowSeconds) {
+    const visible = filterMinerWorkers(workers, filters, activeWindowSeconds);
+    return `<p class="muted">${visible.length} of ${workers.length} workers match these filters.</p>` + renderTable(visible, [
+      { key: "name", label: "Worker" },
+      { key: "acceptedShares", label: "Accepted shares", render: formatNumber },
+      { key: "hashrate", label: "Estimated hashrate", render: formatHashrate },
+      { key: "lastShareAt", label: "Last Share", render: formatDate }
+    ], "No workers match these filters.", { limit: Math.max(1, visible.length) });
+  }
+
   async function lookupMiner(config, wallet) {
     // Fetch miner data plus supporting context in parallel
     const [result, soloResult, pool, network, priceData, allPayments] = await Promise.all([
@@ -985,7 +1016,17 @@
       fetchJson(`${config.apiBaseUrl}/payments`).catch(() => ({ items: [] }))
     ]);
 
-    let htmlContent = "";
+    const workerFilters = readWorkerFilters();
+    const activeWindowSeconds = Number(pool.activityWindowSeconds) > 0 ? Number(pool.activityWindowSeconds) : 900;
+    let htmlContent = `<div class="worker-filters">
+      <label><input id="hide-offline-workers" type="checkbox"${workerFilters.hideOffline ? " checked" : ""}> Hide Offline Workers</label>
+      <label>Worker list history <select id="worker-history-days">
+        <option value="7"${workerFilters.days === 7 ? " selected" : ""}>7 days</option>
+        <option value="30"${workerFilters.days === 30 ? " selected" : ""}>30 days</option>
+        <option value="0"${workerFilters.days === 0 ? " selected" : ""}>All available</option>
+      </select></label>
+      <p class="muted">Offline = no accepted share in the last ${escapeHtml(formatNumber(activeWindowSeconds / 60))} minutes. History is measured from Last Share. Filters only affect worker lists; wallet statistics, blocks and payments are preserved. Workers reappear after submitting a new share.</p>
+    </div>`;
 
     const poolFound = result && result.found;
     const soloFound = soloResult && soloResult.found;
@@ -1030,12 +1071,7 @@
         ]);
 
         htmlContent += "<h3>Workers</h3>";
-        htmlContent += renderTable(workers, [
-          { key: "name", label: "Worker" },
-          { key: "acceptedShares", label: "Accepted shares", render: formatNumber },
-          { key: "hashrate", label: "Estimated hashrate", render: formatHashrate },
-          { key: "lastShareAt", label: "Last Share", render: formatDate }
-        ]);
+        htmlContent += `<div id="pool-worker-list">${renderWorkerTable(workers, workerFilters, activeWindowSeconds)}</div>`;
 
         const apiPayments = paymentsForWallet(allPayments, wallet);
         const recentPayments = Array.isArray(result.recentPayments) ? result.recentPayments : [];
@@ -1070,15 +1106,8 @@
           }
         ]);
 
-        if (soloWorkers.length > 0) {
-          htmlContent += "<h3>SOLO Workers</h3>";
-          htmlContent += renderTable(soloWorkers, [
-            { key: "name", label: "Worker" },
-            { key: "acceptedShares", label: "Accepted shares", render: formatNumber },
-            { key: "hashrate", label: "Estimated hashrate", render: formatHashrate },
-            { key: "lastShareAt", label: "Last Share", render: formatDate }
-          ]);
-        }
+        htmlContent += "<h3>SOLO Workers</h3>";
+        htmlContent += `<div id="solo-worker-list">${renderWorkerTable(soloWorkers, workerFilters, activeWindowSeconds)}</div>`;
 
         if (soloBlocks.length > 0) {
           htmlContent += "<h3>SOLO Blocks Found</h3>";
@@ -1110,6 +1139,18 @@
     }
 
     setHtml("miner-result", htmlContent);
+    const hideOffline = document.getElementById("hide-offline-workers");
+    const historyDays = document.getElementById("worker-history-days");
+    const updateWorkers = () => {
+      const filters = { hideOffline: hideOffline.checked, days: Number(historyDays.value) };
+      try { localStorage.setItem(WORKER_FILTER_KEY, JSON.stringify(filters)); } catch (_error) { /* Storage is optional. */ }
+      setHtml("pool-worker-list", renderWorkerTable(Array.isArray(result.workers) ? result.workers : [], filters, activeWindowSeconds));
+      setHtml("solo-worker-list", renderWorkerTable(Array.isArray(soloResult.workers) ? soloResult.workers : [], filters, activeWindowSeconds));
+    };
+    if (hideOffline && historyDays) {
+      hideOffline.addEventListener("change", updateWorkers);
+      historyDays.addEventListener("change", updateWorkers);
+    }
   }
 
   // ---- Miner wallet persistence (isolated to renderMiner) ----
