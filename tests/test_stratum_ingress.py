@@ -187,6 +187,17 @@ class StratumIngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config.hashrate_assumed_share_difficulty, 0.001)
         self.assertEqual(config.estimated_hashrate_assumed_share_difficulty, 0.001)
 
+    def test_load_config_defaults_vardiff_on_for_pool_and_off_for_solo(self):
+        for mining_mode, expected in (("pool", True), ("solo", False)):
+            with self.subTest(mining_mode=mining_mode):
+                with mock.patch.dict(
+                    "os.environ",
+                    {"PEPEPOW_POOL_CORE_MINING_MODE": mining_mode},
+                    clear=True,
+                ):
+                    config = pool_core_config.load_config()
+                self.assertEqual(config.stratum_vardiff_enabled, expected)
+
     def test_load_config_reads_stratum_vardiff_settings(self):
         with mock.patch.dict(
             "os.environ",
@@ -1365,6 +1376,35 @@ class StratumIngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("reason=vardiff-retarget", combined_logs)
         self.assertIn("vardiffEnabled=True", combined_logs)
 
+    def test_vardiff_very_fast_gpu_session_retargets_up_within_target_window(self):
+        service = StratumIngressService(
+            self._make_config(
+                Path(tempfile.mkdtemp()),
+                stratum_vardiff_enabled=True,
+                stratum_vardiff_initial_difficulty=0.0015,
+                stratum_vardiff_min_difficulty=0.0015,
+            )
+        )
+        state = stratum_ingress.new_connection_state()
+        state.authorized = True
+        state.current_difficulty = 0.0015
+        stats = SessionStats()
+        start = datetime(2026, 4, 22, tzinfo=timezone.utc)
+        stats.vardiff_authorized_at = start
+        stats.vardiff_last_retarget_at = start
+
+        message = None
+        for offset in range(16):
+            message = service._maybe_update_vardiff(
+                state=state,
+                session_stats=stats,
+                observed_at=start + timedelta(seconds=offset),
+                sample_for_vardiff=True,
+            )
+
+        self.assertEqual(state.current_difficulty, 0.006)
+        self.assertEqual(message["params"], [393.216])
+
     def test_vardiff_slow_share_session_retargets_downward(self):
         service = StratumIngressService(
             self._make_config(Path(tempfile.mkdtemp()), stratum_vardiff_enabled=True)
@@ -1432,6 +1472,71 @@ class StratumIngressTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.current_difficulty, 0.2)
         self.assertEqual(message["params"], [13107.2])
 
+    def test_vardiff_no_share_downshifts_with_cooldown_and_respects_minimum(self):
+        service = StratumIngressService(
+            self._make_config(
+                Path(tempfile.mkdtemp()),
+                stratum_vardiff_enabled=True,
+                stratum_vardiff_initial_difficulty=0.1,
+                stratum_vardiff_min_difficulty=0.025,
+            )
+        )
+        state = stratum_ingress.new_connection_state()
+        state.authorized = True
+        state.current_difficulty = 0.1
+        stats = SessionStats()
+        start = datetime(2026, 4, 22, tzinfo=timezone.utc)
+        stats.vardiff_authorized_at = start
+        stats.vardiff_last_retarget_at = start
+
+        self.assertFalse(
+            service._maybe_downshift_vardiff_without_shares(
+                state=state, session_stats=stats, observed_at=start + timedelta(seconds=29)
+            )
+        )
+        self.assertTrue(
+            service._maybe_downshift_vardiff_without_shares(
+                state=state, session_stats=stats, observed_at=start + timedelta(seconds=30)
+            )
+        )
+        self.assertEqual(state.current_difficulty, 0.05)
+        self.assertFalse(
+            service._maybe_downshift_vardiff_without_shares(
+                state=state, session_stats=stats, observed_at=start + timedelta(seconds=44)
+            )
+        )
+        self.assertTrue(
+            service._maybe_downshift_vardiff_without_shares(
+                state=state, session_stats=stats, observed_at=start + timedelta(seconds=45)
+            )
+        )
+        self.assertEqual(state.current_difficulty, 0.025)
+        self.assertFalse(
+            service._maybe_downshift_vardiff_without_shares(
+                state=state, session_stats=stats, observed_at=start + timedelta(seconds=60)
+            )
+        )
+
+    def test_vardiff_manual_share_difficulty_is_not_idle_downshifted(self):
+        service = StratumIngressService(
+            self._make_config(Path(tempfile.mkdtemp()), stratum_vardiff_enabled=True)
+        )
+        state = stratum_ingress.new_connection_state()
+        state.authorized = True
+        state.current_difficulty = 0.1
+        setattr(state, "_manual_share_difficulty_override", True)
+        stats = SessionStats()
+        start = datetime(2026, 4, 22, tzinfo=timezone.utc)
+        stats.vardiff_authorized_at = start
+        stats.vardiff_last_retarget_at = start
+
+        self.assertFalse(
+            service._maybe_downshift_vardiff_without_shares(
+                state=state, session_stats=stats, observed_at=start + timedelta(seconds=90)
+            )
+        )
+        self.assertEqual(state.current_difficulty, 0.1)
+
     def test_vardiff_retarget_next_notify_carries_new_assigned_difficulty(self):
         service = StratumIngressService(
             self._make_config(Path(tempfile.mkdtemp()), stratum_vardiff_enabled=True)
@@ -1455,6 +1560,60 @@ class StratumIngressTests(unittest.IsolatedAsyncioTestCase):
         issued_job = service._job_manager.get_job(job_id)
         self.assertIsNotNone(issued_job)
         self.assertEqual(issued_job.assigned_difficulty, 0.2)
+
+    async def test_vardiff_no_share_downshift_sends_difficulty_and_new_job(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config = self._make_config(
+                Path(tmp_dir),
+                stratum_vardiff_enabled=True,
+                stratum_vardiff_initial_difficulty=0.1,
+                stratum_vardiff_min_difficulty=0.025,
+                stratum_vardiff_target_share_interval_seconds=1.0,
+            )
+            service = StratumIngressService(config)
+            await service.start()
+            reader = writer = None
+            try:
+                reader, writer = await self._open_client(service)
+                await self._rpc_call(
+                    reader,
+                    writer,
+                    {"id": 1, "method": "mining.subscribe", "params": ["test-miner/1.0"]},
+                )
+                writer.write(
+                    json.dumps(
+                        {
+                            "id": 2,
+                            "method": "mining.authorize",
+                            "params": ["PEPEPOW1KnownWalletAddress000000.rig01", "x"],
+                        }
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+                await writer.drain()
+                self.assertTrue((await self._read_json(reader))["result"])
+                initial_difficulty = await self._read_json(reader)
+                initial_notify = await self._read_json(reader)
+                self.assertEqual(initial_difficulty["params"], [6553.6])
+                self.assertEqual(initial_notify["method"], "mining.notify")
+
+                lowered_difficulty = await asyncio.wait_for(
+                    self._read_json(reader), timeout=3.5
+                )
+                lowered_notify = await asyncio.wait_for(
+                    self._read_json(reader), timeout=1.0
+                )
+                self.assertEqual(lowered_difficulty["method"], "mining.set_difficulty")
+                self.assertEqual(lowered_difficulty["params"], [3276.8])
+                self.assertEqual(lowered_notify["method"], "mining.notify")
+                job = service._job_manager.get_job(lowered_notify["params"][0])
+                self.assertIsNotNone(job)
+                self.assertEqual(job.assigned_difficulty, 0.05)
+            finally:
+                if writer is not None:
+                    writer.close()
+                    await writer.wait_closed()
+                await service.stop()
 
     async def test_template_refresh_success_logs_template_fields(self):
         config = self._make_config(
@@ -5971,6 +6130,7 @@ class StratumIngressTests(unittest.IsolatedAsyncioTestCase):
         stratum_vardiff_initial_difficulty: float = 0.1,
         stratum_vardiff_min_difficulty: float = 0.01,
         stratum_vardiff_max_difficulty: float = 64.0,
+        stratum_vardiff_target_share_interval_seconds: float = 15.0,
     ) -> PoolCoreConfig:
         return PoolCoreConfig(
             coin_name="PEPEPOW",
@@ -6017,7 +6177,7 @@ class StratumIngressTests(unittest.IsolatedAsyncioTestCase):
             stratum_vardiff_initial_difficulty=stratum_vardiff_initial_difficulty,
             stratum_vardiff_min_difficulty=stratum_vardiff_min_difficulty,
             stratum_vardiff_max_difficulty=stratum_vardiff_max_difficulty,
-            stratum_vardiff_target_share_interval_seconds=15.0,
+            stratum_vardiff_target_share_interval_seconds=stratum_vardiff_target_share_interval_seconds,
             stratum_vardiff_retarget_interval_seconds=60.0,
             stratum_vardiff_min_shares=4,
             stratum_vardiff_fast_share_interval_seconds=8.0,
