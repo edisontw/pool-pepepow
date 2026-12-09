@@ -284,7 +284,7 @@ def load_config() -> PoolCoreConfig:
             ),
         ),
         stratum_vardiff_enabled=_env_bool(
-            "PEPEPOW_POOL_CORE_STRATUM_VARDIFF_ENABLED", False
+            "PEPEPOW_POOL_CORE_STRATUM_VARDIFF_ENABLED", mining_mode == "pool"
         ),
         stratum_vardiff_initial_difficulty=max(
             DEFAULT_STRATUM_VARDIFF_MIN_DIFFICULTY,
