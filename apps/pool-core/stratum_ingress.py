@@ -143,6 +143,7 @@ class SessionStats:
     vardiff_last_accepted_share_at: datetime | None = None
     vardiff_average_share_interval_seconds: float | None = None
     vardiff_last_retarget_at: datetime | None = None
+    vardiff_authorized_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -528,6 +529,7 @@ class StratumIngressService:
         remote_address = _format_peer(writer.get_extra_info("peername"))
         send_lock = asyncio.Lock()
         notify_task: asyncio.Task[None] | None = None
+        vardiff_task: asyncio.Task[None] | None = None
         template_wake_event = asyncio.Event()
         self._client_writers.add(writer)
         self._active_sessions[state.session_id] = (state, session_stats, remote_address)
@@ -581,6 +583,23 @@ class StratumIngressService:
                         ),
                         name=f"synthetic-notify-{state.session_id}",
                     )
+                if (
+                    dispatch.start_notify_loop
+                    and vardiff_task is None
+                    and self._config.mining_mode == "pool"
+                    and self._config.stratum_vardiff_enabled
+                    and not getattr(state, "_manual_share_difficulty_override", False)
+                ):
+                    vardiff_task = asyncio.create_task(
+                        self._vardiff_idle_loop(
+                            state,
+                            session_stats,
+                            writer,
+                            send_lock,
+                            remote_address,
+                        ),
+                        name=f"vardiff-idle-{state.session_id}",
+                    )
         except ConnectionError:
             LOGGER.debug("Miner disconnected: %s", remote_address)
         finally:
@@ -588,6 +607,10 @@ class StratumIngressService:
                 notify_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await notify_task
+            if vardiff_task is not None:
+                vardiff_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await vardiff_task
             self._flush_reject_log_summary(
                 session_id=state.session_id,
                 remote_address=remote_address,
@@ -641,6 +664,9 @@ class StratumIngressService:
             state.authorized_wallet = wallet
             state.authorized_worker = worker
             state.clean_jobs_legacy = self._config.stratum_notify_clean_jobs_legacy
+            authorized_at = utc_now()
+            session_stats.vardiff_authorized_at = authorized_at
+            session_stats.vardiff_last_retarget_at = authorized_at
             LOGGER.info(
                 "Miner authorized: session=%s wallet=%s worker=%s login=%s legacyNotify=%s",
                 state.session_id,
@@ -3061,44 +3087,70 @@ class StratumIngressService:
         state: ConnectionState | None = None,
         remote_address: str | None = None,
     ) -> None:
-        if payload.get("method") == "mining.set_difficulty":
-            difficulty = None
-            params = payload.get("params")
-            if isinstance(params, list) and params:
-                difficulty = params[0]
-            effective_share_difficulty = (
-                state.current_difficulty if state is not None else None
+        await self._send_messages(
+            writer,
+            send_lock,
+            [payload],
+            state=state,
+            remote_address=remote_address,
+        )
+
+    async def _send_messages(
+        self,
+        writer: asyncio.StreamWriter,
+        send_lock: asyncio.Lock,
+        payloads: list[dict[str, Any]],
+        *,
+        state: ConnectionState | None = None,
+        remote_address: str | None = None,
+    ) -> None:
+        encoded_messages = []
+        for payload in payloads:
+            if payload.get("method") == "mining.set_difficulty":
+                difficulty = None
+                params = payload.get("params")
+                if isinstance(params, list) and params:
+                    difficulty = params[0]
+                effective_share_difficulty = (
+                    state.current_difficulty if state is not None else None
+                )
+                difficulty_scale = (
+                    getattr(self._config, "stratum_wire_difficulty_scale", None)
+                    if hasattr(self, "_config")
+                    else None
+                )
+                LOGGER.info(
+                    "Wire send: session=%s remote=%s method=mining.set_difficulty difficulty=%s effectiveShareDifficulty=%s minerWireDifficulty=%s difficultyScale=%s reason=%s",
+                    state.session_id if state is not None else "unknown",
+                    remote_address or "unknown",
+                    difficulty,
+                    effective_share_difficulty,
+                    difficulty,
+                    difficulty_scale,
+                    state.last_difficulty_reason if state is not None else "unknown",
+                )
+            encoded_messages.append(
+                json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
             )
-            difficulty_scale = (
-                getattr(self._config, "stratum_wire_difficulty_scale", None)
-                if hasattr(self, "_config")
-                else None
-            )
-            LOGGER.info(
-                "Wire send: session=%s remote=%s method=mining.set_difficulty difficulty=%s effectiveShareDifficulty=%s minerWireDifficulty=%s difficultyScale=%s reason=%s",
-                state.session_id if state is not None else "unknown",
-                remote_address or "unknown",
-                difficulty,
-                effective_share_difficulty,
-                difficulty,
-                difficulty_scale,
-                state.last_difficulty_reason if state is not None else "unknown",
-            )
-        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
+
         async with send_lock:
-            writer.write(encoded)
-            await writer.drain()
-        if payload.get("method") == "mining.notify" and state is not None:
-            self._append_notify_evidence(
-                state=state,
-                remote_address=remote_address,
-                payload=payload,
-            )
-            self._remember_notify_debug_context(
-                state=state,
-                remote_address=remote_address,
-                payload=payload,
-            )
+            for encoded in encoded_messages:
+                writer.write(encoded)
+            if encoded_messages:
+                await writer.drain()
+
+        for payload in payloads:
+            if payload.get("method") == "mining.notify" and state is not None:
+                self._append_notify_evidence(
+                    state=state,
+                    remote_address=remote_address,
+                    payload=payload,
+                )
+                self._remember_notify_debug_context(
+                    state=state,
+                    remote_address=remote_address,
+                    payload=payload,
+                )
 
     async def _append_loop(self) -> None:
         log_path = self._config.activity_log_path
@@ -3694,14 +3746,29 @@ class StratumIngressService:
             or session_stats.vardiff_first_accepted_share_at
             or observed_at
         )
-        if (
-            observed_at - retarget_anchor
-        ).total_seconds() < self._config.stratum_vardiff_retarget_interval_seconds:
-            return None
-
         current_difficulty = state.current_difficulty or self._initial_session_difficulty()
         average_interval = session_stats.vardiff_average_share_interval_seconds
-        if average_interval < self._config.stratum_vardiff_fast_share_interval_seconds:
+        target_interval = self._config.stratum_vardiff_target_share_interval_seconds
+        fast_ramp_threshold = min(
+            self._config.stratum_vardiff_fast_share_interval_seconds,
+            target_interval / 4.0,
+        )
+        fast_ramp = (
+            self._config.mining_mode == "pool"
+            and average_interval < fast_ramp_threshold
+        )
+        retarget_interval = (
+            min(self._config.stratum_vardiff_retarget_interval_seconds, target_interval)
+            if fast_ramp
+            else self._config.stratum_vardiff_retarget_interval_seconds
+        )
+        if (observed_at - retarget_anchor).total_seconds() < retarget_interval:
+            return None
+
+        if fast_ramp:
+            scale = min(4.0, target_interval / max(average_interval, 0.1))
+            next_difficulty = current_difficulty * max(2.0, scale)
+        elif average_interval < self._config.stratum_vardiff_fast_share_interval_seconds:
             next_difficulty = current_difficulty * 2.0
         elif average_interval > self._config.stratum_vardiff_slow_share_interval_seconds:
             next_difficulty = current_difficulty / 2.0
@@ -3734,6 +3801,90 @@ class StratumIngressService:
             reason="vardiff-retarget",
         )
         return difficulty_notification(miner_wire_difficulty)
+
+    def _maybe_downshift_vardiff_without_shares(
+        self,
+        *,
+        state: ConnectionState,
+        session_stats: SessionStats,
+        observed_at: datetime,
+    ) -> bool:
+        if (
+            self._config.mining_mode != "pool"
+            or not self._config.stratum_vardiff_enabled
+            or not state.authorized
+            or getattr(state, "_manual_share_difficulty_override", False)
+        ):
+            return False
+
+        authorized_at = session_stats.vardiff_authorized_at
+        if authorized_at is None:
+            return False
+        target_interval = self._config.stratum_vardiff_target_share_interval_seconds
+        last_share_at = session_stats.vardiff_last_accepted_share_at or authorized_at
+        if (observed_at - last_share_at).total_seconds() < 2.0 * target_interval:
+            return False
+
+        last_retarget_at = session_stats.vardiff_last_retarget_at or authorized_at
+        if (observed_at - last_retarget_at).total_seconds() < target_interval:
+            return False
+
+        current_difficulty = state.current_difficulty or self._initial_session_difficulty()
+        next_difficulty = self._clamp_vardiff(current_difficulty / 2.0)
+        if math.isclose(next_difficulty, current_difficulty, rel_tol=0.0, abs_tol=1e-12):
+            return False
+
+        state.current_difficulty = next_difficulty
+        state.last_difficulty_reason = "vardiff-no-share-downshift"
+        session_stats.vardiff_last_retarget_at = observed_at
+        session_stats.vardiff_sample_count = 0
+        session_stats.vardiff_first_accepted_share_at = None
+        session_stats.vardiff_last_accepted_share_at = None
+        session_stats.vardiff_average_share_interval_seconds = None
+        return True
+
+    async def _vardiff_idle_loop(
+        self,
+        state: ConnectionState,
+        session_stats: SessionStats,
+        writer: asyncio.StreamWriter,
+        send_lock: asyncio.Lock,
+        remote_address: str,
+    ) -> None:
+        interval = max(
+            0.1, self._config.stratum_vardiff_target_share_interval_seconds
+        )
+        while not self._stop_event.is_set() and not writer.is_closing():
+            await asyncio.sleep(interval)
+            observed_at = utc_now()
+            if not self._maybe_downshift_vardiff_without_shares(
+                state=state,
+                session_stats=session_stats,
+                observed_at=observed_at,
+            ):
+                continue
+
+            difficulty_message = self._current_difficulty_notification(
+                state,
+                reason="vardiff-no-share-downshift",
+                remote_address=remote_address,
+            )
+            notify_message = self._new_notify_message(state)
+            LOGGER.info(
+                "Vardiff idle downshift: session=%s effectiveShareDifficulty=%s",
+                state.session_id,
+                state.current_difficulty,
+            )
+            try:
+                await self._send_messages(
+                    writer,
+                    send_lock,
+                    [difficulty_message, notify_message],
+                    state=state,
+                    remote_address=remote_address,
+                )
+            except ConnectionError:
+                return
 
     def _clamp_vardiff(self, difficulty: float) -> float:
         minimum = self._config.stratum_vardiff_min_difficulty
