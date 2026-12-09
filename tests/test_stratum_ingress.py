@@ -1382,6 +1382,7 @@ class StratumIngressTests(unittest.IsolatedAsyncioTestCase):
                 Path(tempfile.mkdtemp()),
                 stratum_vardiff_enabled=True,
                 stratum_vardiff_initial_difficulty=0.0015,
+                stratum_vardiff_min_difficulty=0.0015,
             )
         )
         state = stratum_ingress.new_connection_state()
