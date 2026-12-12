@@ -1615,6 +1615,152 @@ class StratumIngressTests(unittest.IsolatedAsyncioTestCase):
                     await writer.wait_closed()
                 await service.stop()
 
+    async def test_notify_refresh_batches_difficulty_and_job_against_idle_downshift(self):
+        class BlockingDrainWriter:
+            def __init__(self):
+                self.messages = []
+                self.first_drain_started = asyncio.Event()
+                self.release_first_drain = asyncio.Event()
+                self.drain_count = 0
+
+            def write(self, data):
+                self.messages.append(json.loads(data.decode("utf-8")))
+
+            async def drain(self):
+                self.drain_count += 1
+                if self.drain_count == 1:
+                    self.first_drain_started.set()
+                    await self.release_first_drain.wait()
+
+            def is_closing(self):
+                return False
+
+        service = StratumIngressService(
+            self._make_config(Path(tempfile.mkdtemp()), stratum_vardiff_enabled=True)
+        )
+        service._job_manager = mock.Mock(latest_template_anchor="new-anchor")
+        service._wait_for_notify_wake = mock.AsyncMock(
+            side_effect=["template-change", "stop"]
+        )
+        service._current_difficulty_notification = mock.Mock(
+            return_value={"method": "mining.set_difficulty", "params": [0.1]}
+        )
+        service._new_notify_message = mock.Mock(
+            return_value={
+                "method": "mining.notify",
+                "params": ["template-job", "prev", "c1", "c2", [], "v", "b", "t", True],
+            }
+        )
+        service._append_notify_evidence = mock.Mock()
+        service._remember_notify_debug_context = mock.Mock()
+
+        state = stratum_protocol.new_connection_state()
+        state.authorized = True
+        state.current_difficulty = 0.1
+        state.last_notified_anchor = "old-anchor"
+        writer = BlockingDrainWriter()
+        send_lock = asyncio.Lock()
+
+        notify_task = asyncio.create_task(
+            service._notify_loop(
+                state, writer, send_lock, "127.0.0.1", asyncio.Event()
+            )
+        )
+        downshift_started = asyncio.Event()
+
+        async def send_idle_downshift_pair():
+            state.current_difficulty = 0.05
+            downshift_started.set()
+            await service._send_messages(
+                writer,
+                send_lock,
+                [
+                    {"method": "mining.set_difficulty", "params": [0.05]},
+                    {"method": "mining.notify", "params": ["idle-job"]},
+                ],
+                state=state,
+                remote_address="127.0.0.1",
+            )
+
+        downshift_task = None
+        try:
+            await asyncio.wait_for(writer.first_drain_started.wait(), timeout=1.0)
+            downshift_task = asyncio.create_task(send_idle_downshift_pair())
+            await asyncio.wait_for(downshift_started.wait(), timeout=1.0)
+            self.assertFalse(downshift_task.done())
+
+            writer.release_first_drain.set()
+            await asyncio.wait_for(
+                asyncio.gather(notify_task, downshift_task), timeout=1.0
+            )
+        finally:
+            writer.release_first_drain.set()
+            for task in (notify_task, downshift_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                *(task for task in (notify_task, downshift_task) if task is not None),
+                return_exceptions=True,
+            )
+
+        self.assertEqual(
+            [
+                (message["method"], message["params"][0])
+                for message in writer.messages
+            ],
+            [
+                ("mining.set_difficulty", 0.1),
+                ("mining.notify", "template-job"),
+                ("mining.set_difficulty", 0.05),
+                ("mining.notify", "idle-job"),
+            ],
+        )
+
+    async def test_handle_client_batches_dispatch_notifications(self):
+        class FakeReader:
+            def __init__(self):
+                self._read = False
+
+            def at_eof(self):
+                return self._read
+
+            async def readline(self):
+                self._read = True
+                return b'{"id":1,"method":"mining.authorize"}\n'
+
+        class FakeWriter:
+            def get_extra_info(self, name):
+                return ("127.0.0.1", 12345)
+
+            def close(self):
+                pass
+
+            async def wait_closed(self):
+                pass
+
+        service = StratumIngressService(self._make_config(Path(tempfile.mkdtemp())))
+        response = {"id": 1, "result": True, "error": None}
+        notifications = [
+            {"method": "mining.set_difficulty", "params": [6553.6]},
+            {"method": "mining.notify", "params": ["job-1"]},
+        ]
+        service._dispatch_line = mock.AsyncMock(
+            return_value=stratum_ingress.DispatchResult(
+                response=response,
+                notifications=notifications,
+            )
+        )
+        service._send_message = mock.AsyncMock()
+        service._send_messages = mock.AsyncMock()
+        service._flush_reject_log_summary = mock.Mock()
+
+        await service._handle_client(FakeReader(), FakeWriter())
+
+        service._send_message.assert_awaited_once()
+        self.assertIs(service._send_message.await_args.args[2], response)
+        service._send_messages.assert_awaited_once()
+        self.assertIs(service._send_messages.await_args.args[2], notifications)
+
     async def test_template_refresh_success_logs_template_fields(self):
         config = self._make_config(
             Path(tempfile.mkdtemp()),
