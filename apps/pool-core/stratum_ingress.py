@@ -563,11 +563,11 @@ class StratumIngressService:
                     state=state,
                     remote_address=remote_address,
                 )
-                for message in dispatch.notifications:
-                    await self._send_message(
+                if dispatch.notifications:
+                    await self._send_messages(
                         writer,
                         send_lock,
-                        message,
+                        dispatch.notifications,
                         state=state,
                         remote_address=remote_address,
                     )
@@ -3037,18 +3037,15 @@ class StratumIngressService:
                     state.previous_job_id,
                     notify_message["params"][8],
                 )
-                if difficulty_message is not None:
-                    await self._send_message(
-                        writer,
-                        send_lock,
-                        difficulty_message,
-                        state=state,
-                        remote_address=remote_address,
-                    )
-                await self._send_message(
+                notifications = (
+                    [difficulty_message, notify_message]
+                    if difficulty_message is not None
+                    else [notify_message]
+                )
+                await self._send_messages(
                     writer,
                     send_lock,
-                    notify_message,
+                    notifications,
                     state=state,
                     remote_address=remote_address,
                 )
